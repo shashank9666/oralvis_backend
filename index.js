@@ -7,45 +7,51 @@ import { v2 as cloudinary } from 'cloudinary';
 import multer from 'multer';
 import dotenv from 'dotenv';
 
-// Configure dotenv
 dotenv.config();
 
 const app = express();
+
 const PORT = process.env.PORT || 5000;
 
-// Ensure required environment variables exist
+// Check environment variables
 if (!process.env.JWT_SECRET) {
   console.error("❌ Missing JWT_SECRET in environment variables");
   process.exit(1);
 }
-if (!process.env.CLOUDINARY_CLOUD_NAME || !process.env.CLOUDINARY_API_KEY || !process.env.CLOUDINARY_API_SECRET) {
+if (
+  !process.env.CLOUDINARY_CLOUD_NAME ||
+  !process.env.CLOUDINARY_API_KEY ||
+  !process.env.CLOUDINARY_API_SECRET
+) {
   console.error("❌ Missing Cloudinary credentials in environment variables");
   process.exit(1);
 }
 
-// Get verbose mode for sqlite3
-const sqlite = sqlite3.verbose();
-
-// ✅ CORS middleware (support production + Vercel previews)
+// CORS configuration allowing your frontend URL(s)
+// ✅ Updated CORS configuration in backend/index.js
+// ✅ Updated CORS configuration
 app.use(
   cors({
     origin: [
-      "https://oralvis-frontend-pi.vercel.app", // production frontend
-      /\.vercel\.app$/ // allow all preview deployments
+      "http://localhost:5173", // ✅ Add for Vite dev server 
+      "https://oralvis-frontend-pi.vercel.app", // Your production frontend
+      /\.vercel\.app$/ // Allow all Vercel preview deployments
     ],
-    methods: ["GET", "POST", "PUT", "DELETE"],
+    methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     credentials: true,
+    allowedHeaders: ["Content-Type", "Authorization"],
   })
 );
 
-// Middleware
+
+
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
-// Database initialization
+const sqlite = sqlite3.verbose();
 const db = new sqlite.Database("database.sqlite");
 
-// Create tables
+// Create tables if not exist
 db.serialize(() => {
   db.run(`CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -64,7 +70,6 @@ db.serialize(() => {
     uploadDate DATETIME DEFAULT CURRENT_TIMESTAMP
   )`);
 
-  // Create default users
   const hashedPassword = bcrypt.hashSync("password123", 10);
   db.run(
     "INSERT OR IGNORE INTO users (email, password, role) VALUES (?, ?, ?)",
@@ -76,7 +81,7 @@ db.serialize(() => {
   );
 });
 
-// Cloudinary configuration
+// Configure Cloudinary
 cloudinary.config({
   cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
   api_key: process.env.CLOUDINARY_API_KEY,
@@ -87,11 +92,9 @@ cloudinary.config({
 const authenticateToken = (req, res, next) => {
   const authHeader = req.headers["authorization"];
   const token = authHeader && authHeader.split(" ")[1];
-
   if (!token) {
     return res.status(401).json({ error: "Access token required" });
   }
-
   jwt.verify(token, process.env.JWT_SECRET, (err, user) => {
     if (err) return res.status(403).json({ error: "Invalid token" });
     req.user = user;
@@ -112,32 +115,51 @@ const requireRole = (role) => {
 // Login endpoint
 app.post("/api/login", (req, res) => {
   const { email, password } = req.body;
-
   db.get("SELECT * FROM users WHERE email = ?", [email], async (err, user) => {
     if (err) {
       return res.status(500).json({ error: "Database error" });
     }
-
     if (!user || !(await bcrypt.compare(password, user.password))) {
       return res.status(401).json({ error: "Invalid credentials" });
     }
-
     const token = jwt.sign(
       { id: user.id, email: user.email, role: user.role },
       process.env.JWT_SECRET,
       { expiresIn: "24h" }
     );
-
-    res.json({ token, role: user.role });
+    res.json({ token, role: user.role, id: user.id });
   });
 });
 
-// Multer configuration for file uploads
+// Signup endpoint
+app.post("/api/signup", (req, res) => {
+  const { email, password, role } = req.body;
+  if (!email || !password || !role) {
+    return res.status(400).json({ error: "Email, password, and role are required" });
+  }
+  if (!["Technician", "Dentist"].includes(role)) {
+    return res.status(400).json({ error: "Invalid role" });
+  }
+  const hashedPassword = bcrypt.hashSync(password, 10);
+  db.run(
+    "INSERT INTO users (email, password, role) VALUES (?, ?, ?)",
+    [email, hashedPassword, role],
+    function (err) {
+      if (err) {
+        if (err.message.includes("UNIQUE constraint failed")) {
+          return res.status(400).json({ error: "Email already exists" });
+        }
+        return res.status(500).json({ error: "Database error" });
+      }
+      res.json({ message: "User created", id: this.lastID });
+    }
+  );
+});
+
+// Configure multer
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: {
-    fileSize: 10 * 1024 * 1024, // 10MB limit
-  },
+  limits: { fileSize: 10 * 1024 * 1024 }, // 10MB
   fileFilter: (req, file, cb) => {
     if (file.mimetype.startsWith("image/")) {
       cb(null, true);
@@ -147,7 +169,7 @@ const upload = multer({
   },
 });
 
-// Upload endpoint
+// Upload endpoint - Technicians only
 app.post(
   "/api/upload",
   authenticateToken,
@@ -156,12 +178,9 @@ app.post(
   async (req, res) => {
     try {
       const { patientName, patientId, scanType, region } = req.body;
-
       if (!req.file) {
         return res.status(400).json({ error: "Image file is required" });
       }
-
-      // Upload to Cloudinary
       const result = await new Promise((resolve, reject) => {
         cloudinary.uploader
           .upload_stream({ folder: "dental-scans" }, (error, result) => {
@@ -171,7 +190,6 @@ app.post(
           .end(req.file.buffer);
       });
 
-      // Save to database
       db.run(
         "INSERT INTO scans (patientName, patientId, scanType, region, imageUrl) VALUES (?, ?, ?, ?, ?)",
         [patientName, patientId, scanType, region, result.secure_url],
@@ -188,17 +206,15 @@ app.post(
   }
 );
 
-// Get all scans endpoint
+// Get scans endpoint - Dentists only
 app.get("/api/scans", authenticateToken, requireRole("Dentist"), (req, res) => {
   db.all("SELECT * FROM scans ORDER BY uploadDate DESC", (err, scans) => {
-    if (err) {
-      return res.status(500).json({ error: "Database error" });
-    }
+    if (err) return res.status(500).json({ error: "Database error" });
     res.json(scans);
   });
 });
 
-// Delete scan by ID
+// Delete scans endpoint - Technicians and Dentists
 app.delete("/api/scans/:id", authenticateToken, (req, res) => {
   const userRole = req.user.role;
   if (!["Technician", "Dentist"].includes(userRole)) {
@@ -208,44 +224,11 @@ app.delete("/api/scans/:id", authenticateToken, (req, res) => {
   db.get("SELECT * FROM scans WHERE id = ?", [scanId], (err, scan) => {
     if (err) return res.status(500).json({ error: "Database error" });
     if (!scan) return res.status(404).json({ error: "Scan not found" });
-
-    db.run("DELETE FROM scans WHERE id = ?", [scanId], function (err) {
+    db.run("DELETE FROM scans WHERE id = ?", [scanId], (err) => {
       if (err) return res.status(500).json({ error: "Database error" });
       res.json({ message: "Scan deleted successfully" });
     });
   });
-});
-
-// Signup endpoint
-app.post("/api/signup", (req, res) => {
-  const { email, password, role } = req.body;
-
-  if (!email || !password || !role) {
-    return res
-      .status(400)
-      .json({ error: "Email, password, and role are required" });
-  }
-
-  if (!["Technician", "Dentist"].includes(role)) {
-    return res.status(400).json({ error: "Invalid role" });
-  }
-
-  const hashedPassword = bcrypt.hashSync(password, 10);
-
-  db.run(
-    "INSERT INTO users (email, password, role) VALUES (?, ?, ?)",
-    [email, hashedPassword, role],
-    function (err) {
-      if (err) {
-        if (err.message.includes("UNIQUE constraint failed")) {
-          return res.status(400).json({ error: "Email already exists" });
-        }
-        return res.status(500).json({ error: "Database error" });
-      }
-
-      res.json({ message: "User created", id: this.lastID });
-    }
-  );
 });
 
 // Start server
