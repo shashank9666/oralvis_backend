@@ -216,6 +216,12 @@ app.post('/api/signup', (req, res) => {
   );
 });
 
+app.use(cors({
+  origin: "https://oralvis-frontend-pi.vercel.app",
+  methods: ["GET", "POST", "PUT", "DELETE"],
+  credentials: true
+}));
+
 app.listen(PORT, () => {
   console.log(`Server running on port ${PORT}`);
 });
