@@ -16,8 +16,14 @@ const PORT = process.env.PORT || 5000;
 // Get verbose mode for sqlite3
 const sqlite = sqlite3.verbose();
 
+// ✅ CORS middleware (placed at the top, before routes)
+app.use(cors({
+  origin: "https://oralvis-frontend-pi.vercel.app",
+  methods: ["GET", "POST", "PUT", "DELETE"],
+  credentials: true
+}));
+
 // Middleware
-app.use(cors());
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
@@ -167,7 +173,8 @@ app.get('/api/scans', authenticateToken, requireRole('Dentist'), (req, res) => {
     res.json(scans);
   });
 });
-// Delete scan by ID (allowed for Technicians and Dentists)
+
+// Delete scan by ID
 app.delete('/api/scans/:id', authenticateToken, (req, res) => {
   const userRole = req.user.role;
   if (!['Technician', 'Dentist'].includes(userRole)) {
@@ -178,14 +185,13 @@ app.delete('/api/scans/:id', authenticateToken, (req, res) => {
     if (err) return res.status(500).json({ error: 'Database error' });
     if (!scan) return res.status(404).json({ error: 'Scan not found' });
 
-    // Optional: Delete image from Cloudinary using public_id if you stored it
-
     db.run('DELETE FROM scans WHERE id = ?', [scanId], function(err) {
       if (err) return res.status(500).json({ error: 'Database error' });
       res.json({ message: 'Scan deleted successfully' });
     });
   });
 });
+
 // Signup endpoint
 app.post('/api/signup', (req, res) => {
   const { email, password, role } = req.body;
@@ -216,12 +222,7 @@ app.post('/api/signup', (req, res) => {
   );
 });
 
-app.use(cors({
-  origin: "https://oralvis-frontend-pi.vercel.app",
-  methods: ["GET", "POST", "PUT", "DELETE"],
-  credentials: true
-}));
-
+// Start server
 app.listen(PORT, () => {
   console.log(`Server running on port ${PORT}`);
 });
