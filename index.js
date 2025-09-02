@@ -13,22 +13,37 @@ dotenv.config();
 const app = express();
 const PORT = process.env.PORT || 5000;
 
+// Ensure required environment variables exist
+if (!process.env.JWT_SECRET) {
+  console.error("❌ Missing JWT_SECRET in environment variables");
+  process.exit(1);
+}
+if (!process.env.CLOUDINARY_CLOUD_NAME || !process.env.CLOUDINARY_API_KEY || !process.env.CLOUDINARY_API_SECRET) {
+  console.error("❌ Missing Cloudinary credentials in environment variables");
+  process.exit(1);
+}
+
 // Get verbose mode for sqlite3
 const sqlite = sqlite3.verbose();
 
-// ✅ CORS middleware (placed at the top, before routes)
-app.use(cors({
-  origin: "https://oralvis-frontend-pi.vercel.app",
-  methods: ["GET", "POST", "PUT", "DELETE"],
-  credentials: true
-}));
+// ✅ CORS middleware (support production + Vercel previews)
+app.use(
+  cors({
+    origin: [
+      "https://oralvis-frontend-pi.vercel.app", // production frontend
+      /\.vercel\.app$/ // allow all preview deployments
+    ],
+    methods: ["GET", "POST", "PUT", "DELETE"],
+    credentials: true,
+  })
+);
 
 // Middleware
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
 // Database initialization
-const db = new sqlite.Database('database.sqlite');
+const db = new sqlite.Database("database.sqlite");
 
 // Create tables
 db.serialize(() => {
@@ -50,31 +65,35 @@ db.serialize(() => {
   )`);
 
   // Create default users
-  const hashedPassword = bcrypt.hashSync('password123', 10);
-  db.run('INSERT OR IGNORE INTO users (email, password, role) VALUES (?, ?, ?)', 
-         ['technician@oralvis.com', hashedPassword, 'Technician']);
-  db.run('INSERT OR IGNORE INTO users (email, password, role) VALUES (?, ?, ?)', 
-         ['dentist@oralvis.com', hashedPassword, 'Dentist']);
+  const hashedPassword = bcrypt.hashSync("password123", 10);
+  db.run(
+    "INSERT OR IGNORE INTO users (email, password, role) VALUES (?, ?, ?)",
+    ["technician@oralvis.com", hashedPassword, "Technician"]
+  );
+  db.run(
+    "INSERT OR IGNORE INTO users (email, password, role) VALUES (?, ?, ?)",
+    ["dentist@oralvis.com", hashedPassword, "Dentist"]
+  );
 });
 
 // Cloudinary configuration
 cloudinary.config({
   cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
   api_key: process.env.CLOUDINARY_API_KEY,
-  api_secret: process.env.CLOUDINARY_API_SECRET
+  api_secret: process.env.CLOUDINARY_API_SECRET,
 });
 
 // JWT middleware
 const authenticateToken = (req, res, next) => {
-  const authHeader = req.headers['authorization'];
-  const token = authHeader && authHeader.split(' ')[1];
+  const authHeader = req.headers["authorization"];
+  const token = authHeader && authHeader.split(" ")[1];
 
   if (!token) {
-    return res.status(401).json({ error: 'Access token required' });
+    return res.status(401).json({ error: "Access token required" });
   }
 
   jwt.verify(token, process.env.JWT_SECRET, (err, user) => {
-    if (err) return res.status(403).json({ error: 'Invalid token' });
+    if (err) return res.status(403).json({ error: "Invalid token" });
     req.user = user;
     next();
   });
@@ -84,29 +103,29 @@ const authenticateToken = (req, res, next) => {
 const requireRole = (role) => {
   return (req, res, next) => {
     if (req.user.role !== role) {
-      return res.status(403).json({ error: 'Insufficient permissions' });
+      return res.status(403).json({ error: "Insufficient permissions" });
     }
     next();
   };
 };
 
 // Login endpoint
-app.post('/api/login', (req, res) => {
+app.post("/api/login", (req, res) => {
   const { email, password } = req.body;
 
-  db.get('SELECT * FROM users WHERE email = ?', [email], async (err, user) => {
+  db.get("SELECT * FROM users WHERE email = ?", [email], async (err, user) => {
     if (err) {
-      return res.status(500).json({ error: 'Database error' });
+      return res.status(500).json({ error: "Database error" });
     }
 
-    if (!user || !await bcrypt.compare(password, user.password)) {
-      return res.status(401).json({ error: 'Invalid credentials' });
+    if (!user || !(await bcrypt.compare(password, user.password))) {
+      return res.status(401).json({ error: "Invalid credentials" });
     }
 
     const token = jwt.sign(
       { id: user.id, email: user.email, role: user.role },
       process.env.JWT_SECRET,
-      { expiresIn: '24h' }
+      { expiresIn: "24h" }
     );
 
     res.json({ token, role: user.role });
@@ -120,109 +139,116 @@ const upload = multer({
     fileSize: 10 * 1024 * 1024, // 10MB limit
   },
   fileFilter: (req, file, cb) => {
-    if (file.mimetype.startsWith('image/')) {
+    if (file.mimetype.startsWith("image/")) {
       cb(null, true);
     } else {
-      cb(new Error('Only image files are allowed'));
+      cb(new Error("Only image files are allowed"));
     }
-  }
+  },
 });
 
 // Upload endpoint
-app.post('/api/upload', authenticateToken, requireRole('Technician'), upload.single('image'), async (req, res) => {
-  try {
-    const { patientName, patientId, scanType, region } = req.body;
-    
-    if (!req.file) {
-      return res.status(400).json({ error: 'Image file is required' });
-    }
+app.post(
+  "/api/upload",
+  authenticateToken,
+  requireRole("Technician"),
+  upload.single("image"),
+  async (req, res) => {
+    try {
+      const { patientName, patientId, scanType, region } = req.body;
 
-    // Upload to Cloudinary
-    const result = await new Promise((resolve, reject) => {
-      cloudinary.uploader.upload_stream(
-        { folder: 'dental-scans' },
-        (error, result) => {
-          if (error) reject(error);
-          else resolve(result);
-        }
-      ).end(req.file.buffer);
-    });
-
-    // Save to database
-    db.run(
-      'INSERT INTO scans (patientName, patientId, scanType, region, imageUrl) VALUES (?, ?, ?, ?, ?)',
-      [patientName, patientId, scanType, region, result.secure_url],
-      function(err) {
-        if (err) {
-          return res.status(500).json({ error: 'Database error' });
-        }
-        res.json({ message: 'Scan uploaded successfully', id: this.lastID });
+      if (!req.file) {
+        return res.status(400).json({ error: "Image file is required" });
       }
-    );
-  } catch (error) {
-    res.status(500).json({ error: 'Upload failed' });
+
+      // Upload to Cloudinary
+      const result = await new Promise((resolve, reject) => {
+        cloudinary.uploader
+          .upload_stream({ folder: "dental-scans" }, (error, result) => {
+            if (error) reject(error);
+            else resolve(result);
+          })
+          .end(req.file.buffer);
+      });
+
+      // Save to database
+      db.run(
+        "INSERT INTO scans (patientName, patientId, scanType, region, imageUrl) VALUES (?, ?, ?, ?, ?)",
+        [patientName, patientId, scanType, region, result.secure_url],
+        function (err) {
+          if (err) {
+            return res.status(500).json({ error: "Database error" });
+          }
+          res.json({ message: "Scan uploaded successfully", id: this.lastID });
+        }
+      );
+    } catch (error) {
+      res.status(500).json({ error: "Upload failed" });
+    }
   }
-});
+);
 
 // Get all scans endpoint
-app.get('/api/scans', authenticateToken, requireRole('Dentist'), (req, res) => {
-  db.all('SELECT * FROM scans ORDER BY uploadDate DESC', (err, scans) => {
+app.get("/api/scans", authenticateToken, requireRole("Dentist"), (req, res) => {
+  db.all("SELECT * FROM scans ORDER BY uploadDate DESC", (err, scans) => {
     if (err) {
-      return res.status(500).json({ error: 'Database error' });
+      return res.status(500).json({ error: "Database error" });
     }
     res.json(scans);
   });
 });
 
 // Delete scan by ID
-app.delete('/api/scans/:id', authenticateToken, (req, res) => {
+app.delete("/api/scans/:id", authenticateToken, (req, res) => {
   const userRole = req.user.role;
-  if (!['Technician', 'Dentist'].includes(userRole)) {
-    return res.status(403).json({ error: 'Insufficient permissions' });
+  if (!["Technician", "Dentist"].includes(userRole)) {
+    return res.status(403).json({ error: "Insufficient permissions" });
   }
   const scanId = req.params.id;
-  db.get('SELECT * FROM scans WHERE id = ?', [scanId], (err, scan) => {
-    if (err) return res.status(500).json({ error: 'Database error' });
-    if (!scan) return res.status(404).json({ error: 'Scan not found' });
+  db.get("SELECT * FROM scans WHERE id = ?", [scanId], (err, scan) => {
+    if (err) return res.status(500).json({ error: "Database error" });
+    if (!scan) return res.status(404).json({ error: "Scan not found" });
 
-    db.run('DELETE FROM scans WHERE id = ?', [scanId], function(err) {
-      if (err) return res.status(500).json({ error: 'Database error' });
-      res.json({ message: 'Scan deleted successfully' });
+    db.run("DELETE FROM scans WHERE id = ?", [scanId], function (err) {
+      if (err) return res.status(500).json({ error: "Database error" });
+      res.json({ message: "Scan deleted successfully" });
     });
   });
 });
 
 // Signup endpoint
-app.post('/api/signup', (req, res) => {
+app.post("/api/signup", (req, res) => {
   const { email, password, role } = req.body;
 
   if (!email || !password || !role) {
-    return res.status(400).json({ error: 'Email, password, and role are required' });
+    return res
+      .status(400)
+      .json({ error: "Email, password, and role are required" });
   }
 
-  if (!['Technician', 'Dentist'].includes(role)) {
-    return res.status(400).json({ error: 'Invalid role' });
+  if (!["Technician", "Dentist"].includes(role)) {
+    return res.status(400).json({ error: "Invalid role" });
   }
 
   const hashedPassword = bcrypt.hashSync(password, 10);
 
   db.run(
-    'INSERT INTO users (email, password, role) VALUES (?, ?, ?)',
+    "INSERT INTO users (email, password, role) VALUES (?, ?, ?)",
     [email, hashedPassword, role],
     function (err) {
       if (err) {
-        if (err.message.includes('UNIQUE constraint failed')) {
-          return res.status(400).json({ error: 'Email already exists' });
+        if (err.message.includes("UNIQUE constraint failed")) {
+          return res.status(400).json({ error: "Email already exists" });
         }
-        return res.status(500).json({ error: 'Database error' });
+        return res.status(500).json({ error: "Database error" });
       }
 
-      res.json({ message: 'User created', id: this.lastID });
+      res.json({ message: "User created", id: this.lastID });
     }
   );
 });
 
 // Start server
 app.listen(PORT, () => {
-  console.log(`Server running on port ${PORT}`);
+  console.log(`✅ Server running on port ${PORT}`);
 });
